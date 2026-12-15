@@ -1,0 +1,124 @@
+name: swift-windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SWIFT_VERSION: "6.3.3"
+      SWIFT_URL: "https://download.swift.org/swift-6.3.3-release/windows10/swift-6.3.3-RELEASE/swift-6.3.3-RELEASE-windows10.exe"
+      SWIFT_SHA256: "235626548f249cd516d3d4d90eee980dccad46f3822dac1f8e3119b0fede94b7"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Runner facts
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "OS: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationVersion
+          "Visual Studio: $vs"
+
+      - name: Install Swift (verified download)
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP "swift-installer.exe"
+          Invoke-WebRequest -Uri $env:SWIFT_URL -OutFile $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "installer sha256: $hash"
+          if ($hash -ne $env:SWIFT_SHA256) { throw "SHA-256 mismatch: expected $env:SWIFT_SHA256" }
+          $sig = Get-AuthenticodeSignature $exe
+          "installer signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          $p = Start-Process -FilePath $exe -ArgumentList "-q" -Wait -PassThru
+          "installer exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "installer failed" }
+          $roots = @("$env:LOCALAPPDATA\Programs\Swift", "$env:ProgramFiles\Swift") | Where-Object { Test-Path $_ }
+          $swift = Get-ChildItem $roots -Recurse -Filter swift.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\Toolchains\\' } | Select-Object -First 1
+          if (-not $swift) { throw "swift.exe not found under: $roots" }
+          $root = ($roots | Select-Object -First 1)
+          $toolBin = $swift.DirectoryName
+          $rtBin = Get-ChildItem "$root\Runtimes" -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "usr\bin" }
+          $sdk = Get-ChildItem "$root\Platforms" -Recurse -Directory -Filter Windows.sdk | Select-Object -First 1
+          "toolchain bin: $toolBin"; "runtime bin: $rtBin"; "sdk: $($sdk.FullName)"
+          $toolBin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $rtBin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "SDKROOT=$($sdk.FullName)\" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "SWIFT_RUNTIME_BIN=$rtBin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: swift --version
+        run: swift --version
+
+      - name: Build debug
+        run: swift build -c debug
+
+      - name: Build release
+        run: swift build -c release
+
+      - name: Run hello (debug and release)
+        run: |
+          .\.build\debug\hello.exe
+          .\.build\release\hello.exe
+
+      - name: Run hello-foundation (release)
+        run: .\.build\release\hello-foundation.exe
+
+      - name: package access level
+        id: access
+        continue-on-error: true
+        run: .\.build\release\access-check.exe
+
+      - name: DLL dependencies (dynamic release build)
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          foreach ($e in 'hello', 'hello-foundation') {
+            "=== $e.exe"
+            & $dumpbin.FullName /nologo /dependents ".\.build\release\$e.exe" | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+          }
+          "=== runtime folder DLLs (name, bytes, signature)"
+          Get-ChildItem $env:SWIFT_RUNTIME_BIN -Filter *.dll | ForEach-Object { "{0} {1} {2}" -f $_.Name, $_.Length, (Get-AuthenticodeSignature $_.FullName).Status }
+
+      - name: Static stdlib build (release)
+        id: static
+        continue-on-error: true
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          swift build -c release --static-swift-stdlib --scratch-path .build-static
+          if ($LASTEXITCODE -ne 0) { throw "static build failed" }
+          "static build seconds: $([int]$sw.Elapsed.TotalSeconds)"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          foreach ($e in 'hello', 'hello-foundation') {
+            $f = Get-Item ".\.build-static\release\$e.exe"
+            "=== $e.exe static: $($f.Length) bytes"
+            & $dumpbin.FullName /nologo /dependents $f.FullName | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+          }
+
+      - name: Run static executables without the Swift runtime on PATH
+        id: staticrun
+        if: steps.static.outcome == 'success'
+        continue-on-error: true
+        run: |
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\\Programs\\Swift\\' -and $_ -notmatch '\\Swift\\' }) -join ';'
+          .\.build-static\release\hello.exe
+          if ($LASTEXITCODE -ne 0) { throw "static hello failed: $LASTEXITCODE" }
+          .\.build-static\release\hello-foundation.exe
+          if ($LASTEXITCODE -ne 0) { throw "static hello-foundation failed: $LASTEXITCODE" }
+
+      - name: Summary
+        if: always()
+        run: |
+          "package access: ${{ steps.access.outcome }}"
+          "static build: ${{ steps.static.outcome }}"
+          "static run without Swift on PATH: ${{ steps.staticrun.outcome }}"
+          if ('${{ steps.access.outcome }}' -ne 'success' -or '${{ steps.static.outcome }}' -ne 'success' -or '${{ steps.staticrun.outcome }}' -ne 'success') {
+            "One or more optional checks did not succeed (see above)."
+            exit 1
+          }
