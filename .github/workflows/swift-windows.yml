@@ -85,40 +85,72 @@ jobs:
           "=== runtime folder DLLs (name, bytes, signature)"
           Get-ChildItem $env:SWIFT_RUNTIME_BIN -Filter *.dll | ForEach-Object { "{0} {1} {2}" -f $_.Name, $_.Length, (Get-AuthenticodeSignature $_.FullName).Status }
 
-      - name: Static stdlib build (release)
-        id: static
+      - name: Static stdlib A (--static-swift-stdlib)
+        id: staticA
         continue-on-error: true
         run: |
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          swift build -c release --static-swift-stdlib --scratch-path .build-static
-          if ($LASTEXITCODE -ne 0) { throw "static build failed" }
-          "static build seconds: $([int]$sw.Elapsed.TotalSeconds)"
+          swift build -c release --static-swift-stdlib --scratch-path .build-sA
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
           foreach ($e in 'hello', 'hello-foundation') {
-            $f = Get-Item ".\.build-static\release\$e.exe"
-            "=== $e.exe static: $($f.Length) bytes"
-            & $dumpbin.FullName /nologo /dependents $f.FullName | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+            $p = ".\.build-sA\release\$e.exe"; "=== $e.exe: $((Get-Item $p).Length) bytes"
+            & $dumpbin /nologo /dependents $p | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
           }
 
-      - name: Run static executables without the Swift runtime on PATH
-        id: staticrun
-        if: steps.static.outcome == 'success'
+      - name: Static stdlib B (-Xswiftc -static-stdlib)
+        id: staticB
         continue-on-error: true
         run: |
-          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\\Programs\\Swift\\' -and $_ -notmatch '\\Swift\\' }) -join ';'
-          .\.build-static\release\hello.exe
-          if ($LASTEXITCODE -ne 0) { throw "static hello failed: $LASTEXITCODE" }
-          .\.build-static\release\hello-foundation.exe
-          if ($LASTEXITCODE -ne 0) { throw "static hello-foundation failed: $LASTEXITCODE" }
+          swift build -c release --scratch-path .build-sB -Xswiftc -static-stdlib
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
+          foreach ($e in 'hello', 'hello-foundation') {
+            $p = ".\.build-sB\release\$e.exe"; "=== $e.exe: $((Get-Item $p).Length) bytes"
+            & $dumpbin /nologo /dependents $p | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+          }
+
+      - name: Run each variant without the Swift runtime on PATH
+        id: norun
+        if: always()
+        continue-on-error: true
+        run: |
+          $clean = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\\Swift\\' }) -join ';'
+          $bad = 0
+          foreach ($dir in '.build-sA', '.build-sB') {
+            foreach ($e in 'hello', 'hello-foundation') {
+              $p = ".\$dir\release\$e.exe"
+              if (-not (Test-Path $p)) { "SKIP $dir/$e (not built)"; $bad++; continue }
+              $env:PATH = $clean; & $p | Out-Null; $code = $LASTEXITCODE
+              if ($code -eq 0) { "PASS $dir/$e runs without the Swift runtime" } else { "FAIL $dir/$e exit $code (0xC0000135 = a DLL was not found)"; $bad++ }
+            }
+          }
+          if ($bad -gt 0) { throw "$bad variant(s) need the Swift runtime DLLs" }
+
+      - name: App-local runtime (dynamic build + DLLs copied next to the exe)
+        id: applocal
+        if: always()
+        continue-on-error: true
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "applocal"; New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item .\.build\release\hello-foundation.exe $out
+          $need = 'swiftCore.dll','swiftCRT.dll','swiftWinSDK.dll','Foundation.dll','FoundationEssentials.dll','FoundationInternationalization.dll','_FoundationICU.dll','swiftDispatch.dll','dispatch.dll','BlocksRuntime.dll','swift_Concurrency.dll','swift_StringProcessing.dll','swift_RegexParser.dll','swiftSynchronization.dll'
+          foreach ($d in $need) { Copy-Item (Join-Path $env:SWIFT_RUNTIME_BIN $d) $out }
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\\Swift\\' }) -join ';'
+          & "$out\hello-foundation.exe"; $code = $LASTEXITCODE
+          "app-local folder: $((Get-ChildItem $out | Measure-Object Length -Sum).Sum) bytes, $((Get-ChildItem $out).Count) files"
+          if ($code -ne 0) { throw "app-local run failed: $code" }
 
       - name: Summary
         if: always()
         run: |
-          "package access: ${{ steps.access.outcome }}"
-          "static build: ${{ steps.static.outcome }}"
-          "static run without Swift on PATH: ${{ steps.staticrun.outcome }}"
-          if ('${{ steps.access.outcome }}' -ne 'success' -or '${{ steps.static.outcome }}' -ne 'success' -or '${{ steps.staticrun.outcome }}' -ne 'success') {
-            "One or more optional checks did not succeed (see above)."
-            exit 1
+          $r = [ordered]@{
+            'package access' = '${{ steps.access.outcome }}'
+            'static A build (--static-swift-stdlib)' = '${{ steps.staticA.outcome }}'
+            'static B build (-Xswiftc -static-stdlib)' = '${{ steps.staticB.outcome }}'
+            'static variants run without Swift runtime' = '${{ steps.norun.outcome }}'
+            'app-local runtime run' = '${{ steps.applocal.outcome }}'
           }
+          $r.GetEnumerator() | ForEach-Object { "{0}: {1}" -f $_.Key, $_.Value }
+          if ($r.Values -contains 'failure' -or $r.Values -contains 'skipped') { "Not every check succeeded (see above)."; exit 1 }
