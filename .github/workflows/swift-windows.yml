@@ -98,10 +98,11 @@ jobs:
             & $dumpbin /nologo /dependents $p | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
           }
 
-      - name: Static stdlib B (-Xswiftc -static-stdlib)
+      - name: Static stdlib B (WindowsExperimental.sdk + -Xswiftc -static-stdlib)
         id: staticB
         continue-on-error: true
         run: |
+          $env:SDKROOT = $env:SDKROOT -replace '\\Windows\.sdk\\$', '\WindowsExperimental.sdk\'
           swift build -c release --scratch-path .build-sB -Xswiftc -static-stdlib
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
@@ -164,7 +165,7 @@ jobs:
           $r = [ordered]@{
             'package access' = '${{ steps.access.outcome }}'
             'static A build (--static-swift-stdlib)' = '${{ steps.staticA.outcome }}'
-            'static B build (-Xswiftc -static-stdlib)' = '${{ steps.staticB.outcome }}'
+            'static B build (WindowsExperimental.sdk + -Xswiftc -static-stdlib)' = '${{ steps.staticB.outcome }}'
             'static C build (WindowsExperimental.sdk)' = '${{ steps.staticC.outcome }}'
             'static variants run without Swift runtime' = '${{ steps.norun.outcome }}'
             'app-local runtime run' = '${{ steps.applocal.outcome }}'
